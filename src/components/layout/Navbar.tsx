@@ -3,7 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { useNotifications } from '../../context/NotificationContext';
 import { LogOut, Menu, X } from 'lucide-react';
-import logo from '../../assets/logo.svg';
+import logo from '../../assets/logo-mark.png';
 import { dashboardPathForRole } from '../../utils/roles';
 import { buttonClasses } from '../ui/buttonStyles';
 
