@@ -20,6 +20,45 @@ function listStorageKey(userId: number) {
   return `adeem_ai_chat_list_${userId}`;
 }
 
+function activeStorageKey(userId: number) {
+  return `adeem_ai_active_conversation_${userId}`;
+}
+
+function draftStorageKey(userId: number) {
+  return `adeem_ai_draft_${userId}`;
+}
+
+const NEW_CHAT_MARKER = 'new';
+const INPUT_MAX_HEIGHT = 160;
+
+function readActiveConversation(userId: number): number | typeof NEW_CHAT_MARKER | null {
+  const raw = localStorage.getItem(activeStorageKey(userId));
+  if (raw === NEW_CHAT_MARKER) return NEW_CHAT_MARKER;
+  const id = Number(raw);
+  return raw && Number.isFinite(id) ? id : null;
+}
+
+function saveActiveConversation(userId: number, id: number | null) {
+  localStorage.setItem(activeStorageKey(userId), id === null ? NEW_CHAT_MARKER : String(id));
+}
+
+function readDraft(userId: number) {
+  try {
+    return sessionStorage.getItem(draftStorageKey(userId)) || '';
+  } catch {
+    return '';
+  }
+}
+
+function saveDraft(userId: number, text: string) {
+  try {
+    if (text) sessionStorage.setItem(draftStorageKey(userId), text);
+    else sessionStorage.removeItem(draftStorageKey(userId));
+  } catch {
+    //
+  }
+}
+
 function deriveTitle(content?: string) {
   const trimmed = content?.trim();
   if (!trimmed) return 'محادثة عن صورة';
@@ -45,8 +84,31 @@ function saveConversationList(userId: number, list: ChatConversationSummary[]) {
   localStorage.setItem(listStorageKey(userId), JSON.stringify(list));
 }
 
-// السجل المحلي هو المرجع الوحيد للمحادثات، فلا نحذف منه إلا إذا أكد السيرفر أن المحادثة غير موجودة
-// أو لا تخص المستخدم (400 حالياً، و404 احتياطاً). انقطاع الشبكة و401 و403 و5xx تُبقي المحادثة (FE-04)
+function persistReply(userId: number, reply: ChatbotMessage, title: string, wasNewConversation: boolean) {
+  const prev = loadConversationList(userId);
+  const existing = wasNewConversation ? undefined : prev.find(c => c.id === reply.conversationId);
+  const updated: ChatConversationSummary = existing
+    ? { ...existing, updatedAt: reply.createdAt }
+    : { id: reply.conversationId, title, updatedAt: reply.createdAt };
+  const next = [updated, ...prev.filter(c => c.id !== reply.conversationId)];
+  saveConversationList(userId, next);
+  saveActiveConversation(userId, reply.conversationId);
+  return next;
+}
+
+interface PendingSend {
+  userId: number;
+  conversationId: number | null;
+  messages: ChatMessage[];
+  promise: Promise<ChatbotMessage>;
+}
+let pendingSend: PendingSend | null = null;
+
+function isCoarsePointer() {
+  return typeof window !== 'undefined' && !!window.matchMedia?.('(pointer: coarse)')?.matches;
+}
+
+
 function isConversationGone(err: unknown) {
   const status = (err as { response?: { status?: number } } | null)?.response?.status;
   return status === 400 || status === 404;
@@ -64,23 +126,35 @@ function toChatMessages(history: ChatbotMessage[]): ChatMessage[] {
 export default function ChatPage() {
   const { user } = useAuth();
   const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [input, setInput] = useState('');
+  const [input, setInput] = useState(() => (user ? readDraft(user.id) : ''));
   const [sending, setSending] = useState(false);
   const [loadingHistory, setLoadingHistory] = useState(true);
   const [error, setError] = useState('');
   const [conversationId, setConversationId] = useState<number | null>(null);
   const [conversations, setConversations] = useState<ChatConversationSummary[]>([]);
-  // محادثة تعذّر تحميلها مؤقتاً (شبكة/جلسة/خطأ سيرفر) - تبقى في السجل مع زر إعادة المحاولة
+
   const [failedLoad, setFailedLoad] = useState<{ id: number; legacy: boolean } | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [selectedImage, setSelectedImage] = useState<File | null>(null);
   const [imagePreview, setImagePreview] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, sending]);
+
+  useEffect(() => {
+    if (user) saveDraft(user.id, input);
+  }, [input, user]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, INPUT_MAX_HEIGHT)}px`;
+  }, [input]);
 
   const loadConversation = async (userId: number, id: number) => {
     setLoadingHistory(true);
@@ -89,9 +163,10 @@ export default function ChatPage() {
       const history = await chatApi.getHistory(id);
       setConversationId(id);
       setMessages(toChatMessages(history));
+      saveActiveConversation(userId, id);
     } catch (err) {
       if (isConversationGone(err)) {
-        // المحادثة لم تعد متاحة (محذوفة/لا تخص المستخدم) - نحذفها من السجل المحلي
+        if (readActiveConversation(userId) === id) localStorage.removeItem(activeStorageKey(userId));
         setConversations(prev => {
           const next = prev.filter(c => c.id !== id);
           saveConversationList(userId, next);
@@ -107,7 +182,6 @@ export default function ChatPage() {
     }
   };
 
-  // ترحيل صيغة المحادثة الواحدة القديمة إلى السجل
   const loadLegacyConversation = async (userId: number, id: number) => {
     setLoadingHistory(true);
     setFailedLoad(null);
@@ -122,6 +196,7 @@ export default function ChatPage() {
       setConversations(migrated);
       saveConversationList(userId, migrated);
       localStorage.removeItem(legacyStorageKey(userId));
+      saveActiveConversation(userId, id);
       setConversationId(id);
       setMessages(toChatMessages(history));
     } catch (err) {
@@ -141,9 +216,7 @@ export default function ChatPage() {
     else loadConversation(user.id, failedLoad.id);
   };
 
-  // تحميل سجل المحادثات المحفوظ محلياً، مع ترحيل صيغة المحادثة الواحدة القديمة إن وُجدت
   useEffect(() => {
-    // التحميل يبدأ بعد انتهاء الـ effect (microtask) حتى لا تتغير الحالة بشكل متزامن داخله
     let active = true;
     Promise.resolve().then(() => {
       if (!active) return;
@@ -153,9 +226,44 @@ export default function ChatPage() {
       }
 
       const list = loadConversationList(user.id);
+
+      const pending = pendingSend && pendingSend.userId === user.id ? pendingSend : null;
+      if (pending) {
+        setConversations(list);
+        setConversationId(pending.conversationId);
+        setMessages(pending.messages);
+        setLoadingHistory(false);
+        setSending(true);
+        pending.promise
+          .then(reply => {
+            if (!active) return;
+            setConversationId(reply.conversationId);
+            setMessages(prev => [...prev, {
+              id: `b-${Date.now()}`,
+              sender: 'ai',
+              text: reply.content,
+              timestamp: new Date(reply.createdAt),
+            }]);
+            setConversations(loadConversationList(user.id));
+          })
+          .catch(err => {
+            if (active) setError(apiErrorMessage(err, 'تعذّر التواصل مع المساعد الذكي، حاول مرة أخرى'));
+          })
+          .finally(() => {
+            if (active) setSending(false);
+          });
+        return;
+      }
+
       if (list.length > 0) {
         setConversations(list);
-        loadConversation(user.id, list[0].id);
+        const saved = readActiveConversation(user.id);
+        if (saved === NEW_CHAT_MARKER) {
+          setLoadingHistory(false);
+          return;
+        }
+        const target = saved !== null && list.some(c => c.id === saved) ? saved : list[0].id;
+        loadConversation(user.id, target);
         return;
       }
 
@@ -197,6 +305,7 @@ export default function ChatPage() {
   };
 
   const handleNewChat = () => {
+    if (user) saveActiveConversation(user.id, null);
     setFailedLoad(null);
     setConversationId(null);
     setMessages([]);
@@ -225,6 +334,7 @@ export default function ChatPage() {
     });
     if (failedLoad?.id === id) setFailedLoad(null);
     if (id === conversationId) {
+      saveActiveConversation(user.id, null);
       setConversationId(null);
       setMessages([]);
     }
@@ -247,16 +357,35 @@ export default function ChatPage() {
     setMessages(prev => [...prev, userMessage]);
 
     const imageToSend = selectedImage;
+    const userId = user.id;
     setInput('');
     setSelectedImage(null);
     setImagePreview(null);
     setSending(true);
     setError('');
 
-    try {
+    const promise = (async () => {
       const reply = imageToSend
         ? await chatApi.askWithImage({ image: imageToSend, content: content || undefined, conversationId })
         : await chatApi.ask({ content, conversationId });
+      persistReply(userId, reply, deriveTitle(content), wasNewConversation);
+      return reply;
+    })();
+    const pending: PendingSend = {
+      userId,
+      conversationId,
+
+      messages: [...messages, { ...userMessage, imageUrl: undefined }],
+      promise,
+    };
+    pendingSend = pending;
+    promise.then(
+      () => { if (pendingSend === pending) pendingSend = null; },
+      () => { if (pendingSend === pending) pendingSend = null; },
+    );
+
+    try {
+      const reply = await promise;
 
       setConversationId(reply.conversationId);
       setMessages(prev => [...prev, {
@@ -265,26 +394,19 @@ export default function ChatPage() {
         text: reply.content,
         timestamp: new Date(reply.createdAt),
       }]);
-
-      setConversations(prev => {
-        let next: ChatConversationSummary[];
-        if (wasNewConversation) {
-          next = [{ id: reply.conversationId, title: deriveTitle(content), updatedAt: reply.createdAt }, ...prev];
-        } else {
-          const existing = prev.find(c => c.id === reply.conversationId);
-          const updated: ChatConversationSummary = existing
-            ? { ...existing, updatedAt: reply.createdAt }
-            : { id: reply.conversationId, title: deriveTitle(content), updatedAt: reply.createdAt };
-          next = [updated, ...prev.filter(c => c.id !== reply.conversationId)];
-        }
-        saveConversationList(user.id, next);
-        return next;
-      });
+      setConversations(loadConversationList(userId));
     } catch (err) {
       setError(apiErrorMessage(err, 'تعذّر التواصل مع المساعد الذكي، حاول مرة أخرى'));
     } finally {
       setSending(false);
     }
+  };
+
+  const handleInputKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key !== 'Enter' || e.shiftKey || e.nativeEvent.isComposing) return;
+    if (isCoarsePointer()) return;
+    e.preventDefault();
+    e.currentTarget.form?.requestSubmit();
   };
 
   return (
@@ -397,7 +519,7 @@ export default function ChatPage() {
 
             {/* Input */}
             <form onSubmit={handleSend} className="p-3">
-              <div className="flex items-center gap-1.5 bg-slate-50 rounded-full border border-slate-200 p-1.5 shadow-sm focus-within:border-brand-300 focus-within:ring-2 focus-within:ring-brand-100 transition-all">
+              <div className="flex items-end gap-1.5 bg-slate-50 rounded-3xl border border-slate-200 p-1.5 shadow-sm focus-within:border-brand-300 focus-within:ring-2 focus-within:ring-brand-100 transition-all">
                 <input
                   ref={fileInputRef}
                   type="file"
@@ -415,12 +537,15 @@ export default function ChatPage() {
                 >
                   <ImagePlus size={18} />
                 </button>
-                <input
-                  type="text"
+                <textarea
+                  ref={textareaRef}
+                  rows={1}
                   value={input}
                   onChange={(e) => setInput(e.target.value)}
+                  onKeyDown={handleInputKeyDown}
                   placeholder={selectedImage ? 'أضف وصفاً للصورة (اختياري)...' : 'اكتب رسالتك هنا...'}
-                  className="flex-1 min-w-0 bg-transparent px-2 py-2 text-sm outline-none placeholder:text-slate-400"
+                  className="flex-1 min-w-0 bg-transparent px-2 py-2 text-sm leading-5 outline-none resize-none placeholder:text-slate-400"
+                  style={{ maxHeight: INPUT_MAX_HEIGHT }}
                   disabled={sending}
                 />
                 <button
